@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <title>Minecraft 2D - Bản Chuẩn Khắc Phục Lỗi</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #222;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            font-family: Arial, sans-serif;
+            overflow: hidden;
+            user-select: none;
+        }
+        canvas {
+            border: 4px solid #fff;
+            box-shadow: 0 0 20px rgba(0,0,0,0.8);
+            background-color: #87CEEB;
+        }
+    </style>
+</head>
+<body>
+
+<canvas id="gameCanvas" width="950" height="650"></canvas>
+
+<script>
+const canvas = document.getElementById("gameCanvas");
+const ctx = canvas.getContext("2d");
+
+// 1. CẤU HÌNH HỆ THỐNG VÀ HẰNG SỐ
+const BLOCK_SIZE = 45;
+const COLS = Math.floor(canvas.width / BLOCK_SIZE);
+const ROWS = Math.floor((canvas.height - 130) / BLOCK_SIZE);
+const UI_TOP = ROWS * BLOCK_SIZE;
+
+const AIR = 0, GRASS = 1, DIRT = 2, STONE = 3, WOOD = 4, LEAF = 5, PLANKS = 6, CRAFTING_TABLE = 7, PICKAXE = 8;
+
+const BLOCK_COLORS = {
+    [GRASS]: "#228B22", [DIRT]: "#8B4513", [STONE]: "#696969",
+    [WOOD]: "#D2B48C", [LEAF]: "#008000", [PLANKS]: "#F4A460",
+    [CRAFTING_TABLE]: "#A0522D", [PICKAXE]: "#C0C0C0"
+};
+
+const BLOCK_NAMES = {
+    [AIR]: "Không khí", [GRASS]: "Cỏ", [DIRT]: "Đất", [STONE]: "Đá",
+    [WOOD]: "Gỗ", [LEAF]: "Lá", [PLANKS]: "Ván", [CRAFTING_TABLE]: "Bàn CT", [PICKAXE]: "Cúp Đá"
+};
+
+const BLOCK_HARDNESS = {
+    [GRASS]: 0.5, [DIRT]: 0.5, [STONE]: 2.0, [WOOD]: 1.0, [LEAF]: 0.1, [PLANKS]: 0.8, [CRAFTING_TABLE]: 1.2
+};
+
+// 2. TRẠNG THÁI TRÒ CHƠI
+let worldData = Array(ROWS).fill().map(() => Array(COLS).fill(AIR));
+let groundHeights = [];
+let droppedItems = [];
+let zombies = [];
+
+let player = {
+    x: canvas.width / 2, y: 50, w: 24, h: 40,
+    velY: 0, isGrounded: false,
+    health: 20, hunger: 20, gameOver: false
+};
+
+let inventory = { [GRASS]: 0, [DIRT]: 5, [STONE]: 0, [WOOD]: 0, [LEAF]: 0, [PLANKS]: 0, [CRAFTING_TABLE]: 0, [PICKAXE]: 0 };
+let hotbar = [DIRT, GRASS, STONE, WOOD, PLANKS, CRAFTING_TABLE, PICKAXE, AIR];
+let activeSlot = 0;
+
+let isDay = true;
+let timeCounter = 0;
+let zombieSpawnTimer = 0;
+let zombieDamageCooldown = 0;
+
+let mining = { gx: -1, gy: -1, progress: 0 };
+let keys = {};
+let mouse = { x: 0, y: 0, leftPressed: false };
+
+// 3. KHỞI TẠO THẾ GIỚI
+function initWorld() {
+    let baseHeight = Math.floor(ROWS / 2);
+    for (let c = 0; c < COLS; c++) {
+        if (c === 0) groundHeights.push(baseHeight);
+        else {
+            let change = [ -1, 0, 1 ][Math.floor(Math.random() * 3)];
+            let h = groundHeights[c - 1] + change;
+            h = Math.max(3, Math.min(h, ROWS - 4));
+            groundHeights.push(h);
+        }
+    }
+
+    for (let c = 0; c < COLS; c++) {
+        let gh = groundHeights[c];
+        worldData[gh][c] = GRASS;
+        for (let r = gh + 1; r < ROWS; r++) {
+            worldData[r][c] = (r < gh + 4) ? DIRT : STONE;
+        }
+    }
+
+    for (let c = 2; c < COLS - 2; c += 6) {
+        if (Math.random() > 0.3) {
+            let gh = groundHeights[c];
+            worldData[gh - 1][c] = WOOD;
+            worldData[gh - 2][c] = WOOD;
+            worldData[gh - 3][c] = LEAF;
+            worldData[gh - 3][c - 1] = LEAF;
+            worldData[gh - 3][c + 1] = LEAF;
+        }
+    }
+    player.y = (groundHeights[Math.floor(COLS / 2)] * BLOCK_SIZE) - player.h;
+}
+
+// 4. KIỂM TRA VA CHẠM
+function checkCollision(px, py, pw = player.w, ph = player.h) {
+    let corners = [ {x: px, y: py}, {x: px + pw, y: py}, {x: px, y: py + ph}, {x: px + pw, y: py + ph} ];
+    for (let corner of corners) {
+        let gx = Math.floor(corner.x / BLOCK_SIZE);
+        let gy = Math.floor(corner.y / BLOCK_SIZE);
+        if (gx >= 0 && gx < COLS && gy >= 0 && gy < ROWS) {
+            if (worldData[gy][gx] !== AIR) return true;
+        }
+    }
+    return false;
+}
+
+// 5. VÒNG LẶP CHÍNH
+let lastTime = performance.now();
+function gameLoop(now) {
+    let dt = (now - lastTime) / 1000;
+    lastTime = now;
+    update(dt);
+    render();
+    requestAnimationFrame(gameLoop);
+}
+
+function update(dt) {
+    if (player.gameOver) {
+        if (keys[" "]) resetGame();
+        return;
+    }
+
+    timeCounter += dt;
+    if (timeCounter > 25) {
+        isDay = !isDay;
+        timeCounter = 0;
+        if (isDay) zombies = [];
+    }
+
+    if (Math.random() < 0.001 && player.hunger > 0) player.hunger--;
+    if (player.hunger === 0 && player.health > 0 && Math.random() < 0.005) player.health--;
+
+    if (!isDay) {
+        zombieSpawnTimer += dt;
+        if (zombieSpawnTimer > 6 && zombies.length < 4) {
+            let spawnC = Math.random() > 0.5 ? 0 : COLS - 1;
+            zombies.push({
+                x: spawnC * BLOCK_SIZE, y: (groundHeights[spawnC] * BLOCK_SIZE) - 40,
+                velY: 0, hp: 10, w: 24, h: 40
+            });
+            zombieSpawnTimer = 0;
+        }
+    }
+
+    let pSpeed = 3.5;
+    if (keys["a"] || keys["ArrowLeft"]) {
+        player.x -= pSpeed;
+        if (checkCollision(player.x, player.y)) player.x += pSpeed;
+    }
+    if (keys["d"] || keys["ArrowRight"]) {
+        player.x += pSpeed;
+        if (checkCollision(player.x, player.y)) player.x -= pSpeed;
+    }
+
+    player.velY += 0.5;
+    player.y += player.velY;
+    if (checkCollision(player.x, player.y)) {
+        if (player.velY > 0) {
+            player.y = Math.floor(player.y / BLOCK_SIZE) * BLOCK_SIZE + (BLOCK_SIZE - player.h) - 1;
+            player.isGrounded = true;
+        } else if (player.velY < 0) {
+            player.y = (Math.floor(player.y / BLOCK_SIZE) + 1) * BLOCK_SIZE + 1;
+        }
+        player.velY = 0;
+    } else {
+        player.isGrounded = false;
+    }
+
+    if ((keys["w"] || keys[" "] || keys["ArrowUp"]) && player.isGrounded) {
+        player.velY = -10.5;
+        player.isGrounded = false;
+    }
+
+    let mgx = Math.floor(mouse.x / BLOCK_SIZE);
+    let mgy = Math.floor(mouse.y / BLOCK_SIZE);
+
+    if (mouse.leftPressed && mgx >= 0 && mgx < COLS && mgy >= 0 && mgy < ROWS && worldData[mgy][mgx] !== AIR) {
+        if (mgx !== mining.gx || mgy !== mining.gy) {
+            mining.gx = mgx; mining.gy = mgy; mining.progress = 0;
+        }
+        let bId = worldData[mgy][mgx];
+        let hardness = BLOCK_HARDNESS[bId] || 0.5;
+        let toolMultiplier = (hotbar[activeSlot] === PICKAXE && inventory[PICKAXE] > 0) ? 3.5 : 1.0;
+
+        mining.progress += (dt / hardness) * toolMultiplier;
+
+        if (mining.progress >= 1.0) {
+            droppedItems.push({ id: bId, x: mgx * BLOCK_SIZE + 15, y: mgy * BLOCK_SIZE + 15, velY: -3 });
+            worldData[mgy][mgx] = AIR;
+            mining.gx = -1; mining.gy = -1; mining.progress = 0;
+        }
+    } else {
+        mining.gx = -1; mining.gy = -1;
+    }
+
+    if (zombieDamageCooldown > 0) zombieDamageCooldown--;
+    zombies.forEach((z, idx) => {
+        if (z.x < player.x) z.x += 1.5; else z.x -= 1.5;
+        z.velY += 0.5; z.y += z.velY;
+
+        if (checkCollision(z.x, z.y, z.w, z.h)) {
+            if (z.velY > 0) {
+                z.y = Math.floor(z.y / BLOCK_SIZE) * BLOCK_SIZE + (BLOCK_SIZE - z.h) - 1;
+                if (Math.random() < 0.05) z.velY = -8;
+            }
+            z.velY = 0;
+        }
+
+        if (player.x < z.x + z.w && player.x + player.w > z.x && player.y < z.y + z.h && player.y + player.h > z.y) {
+            if (zombieDamageCooldown === 0) {
+                player.health -= 2;
+                zombieDamageCooldown = 45;
+                if (player.health <= 0) player.gameOver = true;
+            }
+        }
+    });
+
+    // SỬA LỖI LOGIC HÚT ĐỒ TẠI ĐÂY
+    for (let i = droppedItems.length - 1; i >= 0; i--) {
+        let drop = droppedItems[i];
+        drop.velY += 0.4; 
+        drop.y += drop.velY;
+        
+        let dgx = Math.floor(drop.x / BLOCK_SIZE);
+        let dgy = Math.floor(drop.y / BLOCK_SIZE);
+        if (dgx >= 0 && dgx < COLS && dgy >= 0 && dgy < ROWS && worldData[dgy][dgx] !== AIR) {
+            drop.y = dgy * BLOCK_SIZE + BLOCK_SIZE / 2;
+            drop.velY = 0;
+        }
+        
+        let pCenterX = player.x + player.w / 2;
+        let pCenterY = player.y + player.h / 2;
+        let dist = Math.hypot(pCenterX - drop.x, pCenterY - drop.y);
+        
+        if (dist < 60) {
+            inventory[drop.id]++;
+            droppedItems.splice(i, 1);
+        }
+    }
+}
+
+// 6. ĐỒ HỌA
+function render() {
+    ctx.fillStyle = isDay ? "#87CEEB" : "#0F0F23";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    for (let r = 0; r < ROWS; r++) {
+        for (let c = 0; c < COLS; c++) {
+            let bType = worldData[r][c];
+            if (bType !== AIR) {
+                ctx.fillStyle = BLOCK_COLORS[bType];
+                ctx.fillRect(c * BLOCK_SIZE, r * BLOCK_SIZE, BLOCK_SIZE, BLOCK_SIZE);
+                ctx.strokeStyle = "#000";
+                ctx.lineWidth = 1;
+                ctx.strokeRect(c * BLOCK_SIZE, r * BLOCK_SIZE, BLOCK_SIZE, BLOCK_SIZE);
+            }
+        }
+    }
+
+    if (mining.gx !== -1 && mining.gy !== -1) {
+        ctx.beginPath();
+        let cx = mining.gx * BLOCK_SIZE + BLOCK_SIZE / 2;
+        let cy = mining.gy * BLOCK_SIZE + BLOCK_SIZE / 2;
+        let radius = (1.0 - mining.progress) * (BLOCK_SIZE / 2);
+        if (radius > 1) {
+            ctx.arc(cx, cy, radius, 0, 2 * Math.PI);
+            ctx.strokeStyle = "red";
+            ctx.lineWidth = 2;
+            ctx.stroke();
+        }
+    }
+
+    ctx.fillStyle = "#FFF";
+    droppedItems.forEach(drop => ctx.fillRect(drop.x, drop.y, 12, 12));
+
+    zombies.forEach(z => {
+        ctx.fillStyle = "#2E8B57";
+        ctx.fillRect(z.x, z.y, z.w, z.h);
+        ctx.fillStyle = "red";
+        ctx.fillRect(z.x, z.y - 8, (z.w * (z.hp / 10)), 4);
+    });
+
+    ctx.fillStyle = "#00BFFF";
+    ctx.fillRect(player.x, player.y, player.w, player.h);
+
+    ctx.fillStyle = "#282828";
+    ctx.fillRect(0, UI_TOP, canvas.width, canvas.height - UI_TOP);
+ctx.fillStyle = "#FF3232"; ctx.font = "15px Arial";ctx.fillText("MÁU: " + "♥".repeat(Math.max(0, Math.floor(player.health / 2))) +  (${player.health}), 20, UI_TOP + 30);ctx.fillStyle = "#D2691E";ctx.fillText("ĐÓI: " + "♦".repeat(Math.max(0, Math.floor(player.hunger / 2))) +  (${player.hunger}), 20, UI_TOP + 55);ctx.fillStyle = "#FFF";ctx.fillText("THỜI GIAN: " + (isDay ? "BAN NGÀY" : "BAN ĐÊM (CÓ ZOMBIE!)"), 20, UI_TOP + 80);for (let i = 0; i < 8; i++) {let bx = 320 + (i * 62);let by = UI_TOP + 20;ctx.fillStyle = "#5A5A5A";ctx.fillRect(bx, by, 50, 50);ctx.strokeStyle = (i === activeSlot) ? "#FFD700" : "#FFF";ctx.lineWidth = (i === activeSlot) ? 3 : 1;ctx.strokeRect(bx, by, 50, 50);let itemId = hotbar[i];if (itemId !== AIR) {ctx.fillStyle = BLOCK_COLORS[itemId] || "#FFF";ctx.fillRect(bx + 15, by + 10, 20, 20);ctx.fillStyle = "#FFF"; ctx.font = "11px Arial";ctx.fillText(inventory[itemId], bx + 5, by + 45);ctx.fillText(BLOCK_NAMES[itemId], bx + 16, by + 45);}}ctx.fillStyle = "#FFD700"; ctx.fillText("CÔNG THỨC CHẾ TẠO TRÊN BÀN PHÍM:", 20, UI_TOP + 112);ctx.fillStyle = "#FFF";ctx.fillText("Phím [E]: 1 Gỗ -> 4 Ván Gỗ", 300, UI_TOP + 112);ctx.fillText("Phím [C]: 4 Ván Gỗ -> 1 Bàn Chế Tạo", 510, UI_TOP + 112);ctx.fillText("Phím [R]: Cúp Đá (Tốn 3 Đá + 2 Ván Gỗ)", 730, UI_TOP + 112);if (player.gameOver) {ctx.fillStyle = "rgba(0,0,0,0.85)";ctx.fillRect(0, 0, canvas.width, canvas.height);ctx.fillStyle = "red"; ctx.font = "30px Arial";ctx.fillText("BẠN ĐÃ BỊ ZOMBIE ĂN THỊT!", canvas.width / 2 - 180, canvas.height / 2 - 20);ctx.fillStyle = "#FFF"; ctx.font = "16px Arial";ctx.fillText("Nhấn phím [SPACE] để hồi sinh lại cuộc đời mới", canvas.width / 2 - 140, canvas.height / 2 + 20);}}function resetGame() {player.health = 20; player.hunger = 20; player.gameOver = false;player.x = canvas.width / 2; player.y = 50; player.velY = 0;zombies = []; droppedItems = [];}// 7. SỰ KIỆNwindow.addEventListener("keydown", e => {keys[e.key.toLowerCase()] = true;keys[e.key] = true;if (e.key >= "1" && e.key <= "8") activeSlot = parseInt(e.key) - 1;if (e.key.toLowerCase() === "e" && inventory[WOOD] >= 1) { inventory[WOOD]--; inventory[PLANKS] += 4; }if (e.key.toLowerCase() === "c" && inventory[PLANKS] >= 4) { inventory[PLANKS] -= 4; inventory[CRAFTING_TABLE]++; }if (e.key.toLowerCase() === "r" && inventory[STONE] >= 3 && inventory[PLANKS] >= 2) {inventory[STONE] -= 3; inventory[PLANKS] -= 2; inventory[PICKAXE]++;}});window.addEventListener("keyup", e => {keys[e.key.toLowerCase()] = false;keys[e.key] = false;});canvas.addEventListener("mousemove", e => {let rect = canvas.getBoundingClientRect();mouse.x = e.clientX - rect.left;mouse.y = e.clientY - rect.top;});canvas.addEventListener("mousedown", e => {if (e.button === 0) mouse.leftPressed = true;if (e.button === 2) {e.preventDefault();let mgx = Math.floor(mouse.x / BLOCK_SIZE);let mgy = Math.floor(mouse.y / BLOCK_SIZE);if (mgx >= 0 && mgx < COLS && mgy >= 0 && mgy < ROWS) {let currentItem = hotbar[activeSlot];if (currentItem !== AIR && currentItem !== PICKAXE && inventory[currentItem] > 0 && worldData[mgy][mgx] === AIR) {if (!(player.x < (mgx+1)BLOCK_SIZE && player.x + player.w > mgxBLOCK_SIZE && player.y < (mgy+1)BLOCK_SIZE && player.y + player.h > mgyBLOCK_SIZE)) {worldData[mgy][mgx] = currentItem;inventory[currentItem]--;}}}}if (e.button === 0) {for (let i = zombies.length - 1; i >= 0; i--) {let z = zombies[i];if (mouse.x >= z.x && mouse.x <= z.x + z.w && mouse.y >= z.y && mouse.y <= z.y + z.h) {let dist = Math.hypot(player.x - z.x, player.y - z.y);if (dist < 120) {z.hp -= 3.4;z.x += (player.x < z.x) ? 25 : -25;if (z.hp <= 0) zombies.splice(i, 1);}}}}});canvas.addEventListener("mouseup", e => { if (e.button === 0) mouse.leftPressed = false; });canvas.addEventListener("contextmenu", e => e.preventDefault());initWorld();requestAnimationFrame(gameLoop);
+
+
